@@ -1,4 +1,4 @@
-# 微信助手安装和升级（dsh-wechat-allsessions v0.4.17）
+# 微信助手安装和升级（dsh-wechat-allsessions v0.4.18）
 
 ## 保持原配置及数据
 
@@ -8,7 +8,7 @@
 
 ## 安装
 
-可用 DSH 插件管理器更新；若原先按本地源码 file: 方式安装，请将现有依赖更新到 0.4.17，并在当前 Profile 的配置中保留原依赖、旧 bundle 和已有个性化设置。新装时在 Cordis 补丁顶层 YAML 中增加以下 insert 项（**不要覆盖已有数组**）：
+可用 DSH 插件管理器更新；若原先按本地源码 file: 方式安装，请将现有依赖更新到 0.4.18，并在当前 Profile 的配置中保留原依赖、旧 bundle 和已有个性化设置。新装时在 Cordis 补丁顶层 YAML 中增加以下 insert 项（**不要覆盖已有数组**）：
 
 ~~~yaml
 - insert:
@@ -47,6 +47,12 @@
 
 广播消息开头固定显示 **对话ID** 和 **对话标题**。只有完成的回复被广播，不补发历史、文件或审批。
 微信消息按完整句子、行与段落安全分段，不截断 /session 会话命令。正文或单句超限时会明确告知省略，绝不发送无法使用的残缺会话 ID。
+
+## v0.4.18 Windows 重启后幽灵托盘图标
+
+修复 `/restart` 通过 `Process.Kill()` 停止 Desktop 后通知区域遗留旧图标的问题：确认旧进程树已终止后、启动新进程前，以无点击的 `WM_MOUSEMOVE` 消息刷新 Explorer 的托盘范围，分别覆盖传统 `ToolbarWindow32` 与 Windows 11 XAML 合成窗口。只在对应任务栏通知矩形内发送，且 2.5 秒以内终止尝试。不会移动真实鼠标、重启 Explorer、关闭其他应用或创建常驻后台任务；失败不会阻塞新 Desktop 启动。
+
+`--probe-tray` 仅检查本机是否找到可刷新目标，`--probe-hover` 在独立消息窗口测试消息派发，均不停止 Desktop。重启票据保存 `trayMouseMoveDelivered` 诊断值，不能单凭该值判断图标已经从微信用户的 Windows 桌面上消失；必须通过真实重启验证。
 
 ## v0.4.17 实时输入状态、工具进度与多次重启自恢复
 
@@ -127,7 +133,7 @@ v0.4.7 的 /restart 运行链不启动 CMD 或 PowerShell。进程检查、调�
 检查安装版本不能只查看 GitHub 或源码仓库：必须核验当前 DSH Profile 下 node_modules/dsh-wechat-allsessions/package.json 版本、Host 实际加载的插件代码，并查看 /plugins/dsh-wechat-allsessions/status 的 version。若 /help 仍然进入了“最新 DSH 对话”而不是由微信助手直接回复，则当前微信消息由旧插件/其他桥接接收，排查该消费者之前不要叠加启动新的 getUpdates。状态接口新增的 sendLog.kind=wechat-command 可追踪微信命令回复发送是否成功（没有用户 ID 或敏感 token）。
 
 
-1. 检查已安装插件 package.json 版本为 0.4.17；设置页显示“微信助手”。
+1. 检查已安装插件 package.json 版本为 0.4.18；设置页显示“微信助手”。
 2. 启用后查看 GET /plugins/dsh-wechat-allsessions/status，确认 connected:true、polling:true、broadcastReady:true。
 3. 微信发送 /help、/list，确认以前从未广播的冷态旧会话出现在 `/list`，但已归档、子代理内部会话、空白占位均不显示。
 4. 发送 /session 确认只列已绑定会话；发送 /session add <会话ID> 手动绑定一个未归档旧会话，再用 /session <会话ID> 选择回复目标。

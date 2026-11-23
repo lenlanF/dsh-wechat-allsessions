@@ -259,3 +259,53 @@ test('native helper atomically persists restart tickets and verifies a single ex
   assert.ok(source.includes('workerPid'));
   assert.ok(source.includes('PT0S'));
 });
+
+test('stale Windows tray icons are refreshed only after old Desktop shutdown, before relaunch', async () => {
+  const source = await readFile(new URL('../scripts/windows/desktop-restart-native.cs', import.meta.url), 'utf8');
+  const execute = source.slice(source.indexOf('private static int Execute(string ticketPath)'));
+  const stopAt = execute.indexOf('StopDesktopTree(tree, original.Path);');
+  const refreshAt = execute.indexOf('RefreshStaleNotificationIcons();');
+  const launchAt = execute.indexOf('LaunchOrReuseDesktop(ticket, out newPid);');
+  assert.ok(stopAt >= 0 && refreshAt > stopAt && launchAt > refreshAt);
+  assert.ok(source.includes('FindNotificationToolbars()'), 'legacy Windows 10 notification area');
+  assert.ok(source.includes('FindModernNotificationHosts()'), 'Windows 11 XAML taskbar fallback');
+  assert.ok(source.includes('"TrayNotifyWnd"'));
+  assert.ok(source.includes('"Windows.UI.Composition.DesktopWindowContentBridge"'));
+  assert.ok(source.includes('SendMessageTimeout(toolbar, WmMouseMove') ||
+    source.includes('SendNotificationHover(toolbar, x, y)'));
+  assert.ok(source.includes('SmtoAbortIfHung'), 'must not hang when Explorer is busy');
+  assert.ok(source.includes('elapsed.ElapsedMilliseconds < 2500'), 'bounded UI message dispatch');
+  assert.ok(source.includes('Put(ticket, "trayMouseMoveDelivered", trayMouseMoveDelivered)'));
+  assert.equal(source.includes('SetCursorPos('), false);
+  assert.equal(source.includes('SendInput('), false);
+  assert.equal(source.includes('taskkill.exe'), false);
+  assert.equal(source.includes('explorer.exe'), false);
+  assert.equal(source.includes('WM_CLOSE'), true, 'document why Electron window close is insufficient');
+});
+
+test('native hover probe dispatches mouse-move without using physical cursor or Explorer', async t => {
+  if (process.platform !== 'win32') { t.skip('Windows GUI-only native probe'); return; }
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const exe = fileURLToPath(new URL('../bin/win-x64/dsh-wechat-restart.exe', import.meta.url));
+  const { stdout } = await promisify(execFile)(exe, ['--probe-hover'],
+    { windowsHide: true, timeout: 15000, maxBuffer: 4096 });
+  assert.deepEqual(JSON.parse(stdout.trim()), {
+    syntheticMouseMoveSent: true, cursorRelocationUsed: false,
+    explorerNotContacted: true,
+  });
+});
+
+test('native tray probe selects old ToolbarWindow32 or Windows 11 composition safely', async t => {
+  if (process.platform !== 'win32') { t.skip('Windows GUI-only native probe'); return; }
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const exe = fileURLToPath(new URL('../bin/win-x64/dsh-wechat-restart.exe', import.meta.url));
+  const { stdout } = await promisify(execFile)(exe, ['--probe-tray'],
+    { windowsHide: true, timeout: 15000, maxBuffer: 4096 });
+  const probe = JSON.parse(stdout.trim());
+  assert.ok(Number.isSafeInteger(probe.notificationToolbars) && probe.notificationToolbars >= 0);
+  assert.ok(Number.isSafeInteger(probe.modernNotificationHosts) && probe.modernNotificationHosts >= 0);
+  assert.equal(probe.refreshSupported, probe.notificationToolbars + probe.modernNotificationHosts > 0);
+  assert.equal(probe.realCursorMoved, false);
+});

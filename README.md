@@ -1,12 +1,20 @@
 # 微信助手（dsh-wechat-allsessions）
 
-**v0.4.17 · DeepSeek Harness 微信 iLink 插件**
+**v0.4.18 · DeepSeek Harness 微信 iLink 插件**
 
 微信助手从 DSH 持久化目录中发现**正常、未归档的用户会话**（包括从未广播的冷态旧会话）；默认排除归档、子代理内部任务和空白占位会话。发现不等于绑定。只有微信发送 `/session add <会话ID>` 才会建立绑定，随后 `/session <会话ID>` 选择回复目标。绑定会话的广播开关独立保留。
 
 为兼容旧版数据，原 npm 包名、插件标识、配置命名空间、HTTP 接口前缀及 GitHub 仓库名称仍为 **dsh-wechat-allsessions**。**微信助手只是显示名称，不要将 Cordis ID 修改成中文。**
 
 ## 核心功能
+
+### 0.4.18 Windows 托盘幽灵图标修复
+
+DSH Desktop 关闭主窗口只是隐藏至托盘（不是退出），其正常退出会主动调用 Electron Tray 的销毁接口。微信 `/restart` 为保持无人值守、静默、独立的重启能力，会安全终止原 Desktop 进程树；Windows Explorer 可能在旧进程被强制结束后仍显示失效通知图标，直到鼠标移过。
+
+重启助手现在在**验证旧安装路径所有进程全部退出后、新主实例启动前**，以 Win32 `WM_MOUSEMOVE` 非点击消息通知 Explorer 的托盘区域刷新。兼容旧版 `ToolbarWindow32` 和较新 Windows 11 的 `TrayNotifyWnd` + XAML `DesktopWindowContentBridge`，并限定于托盘矩形，超过时限即放弃清理、不影响 DSH 启动。**不会移动真实鼠标、重启 Explorer、改变任务栏固定项、触发弹窗或额外创建常驻任务。** 将发送成功的消息数作为无敏感数据的诊断值 `trayMouseMoveDelivered` 保存于成功重启的票据；消息发送成功不等于已确认图标在屏幕上消失。
+
+原生工具新增只读 `--probe-tray` 检测当前 Windows 托盘窗口结构，以及用消息专用窗口验证 P/Invoke 的 `--probe-hover`，两者均不会重启或修改 DSH。真实图标消失效果仍以升级后的实际 `/restart` 观察为准。
 
 ### 0.4.17 重启后的广播恢复与微信实时状态
 

@@ -30,6 +30,181 @@ namespace DshWechatRestart {
     private const uint TokenQuery = 0x0008;
     private const int TokenElevationClass = 20;
 
+
+    // Explorer may retain a dead notification-area icon after Process.Kill()
+    // until the user hovers over it. DSH deliberately hides on WM_CLOSE, so
+    // posting WM_CLOSE cannot initiate a silent, confirmed application quit.
+    // Send only non-click mouse-move messages to Explorer's notification toolbars
+    // AFTER the old process tree has exited; never move the real pointer,
+    // restart Explorer, or enumerate unrelated application windows.
+    private const uint WmMouseMove = 0x0200;
+    private const uint SmtoAbortIfHung = 0x0002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowPoint { public int X, Y; }
+    private sealed class NotificationHost {
+      public IntPtr Window;
+      public WindowRect ScreenArea;
+    }
+    private delegate bool EnumWindowProc(IntPtr handle, IntPtr data);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string className, string windowName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr previous, string className, string windowName);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumChildWindows(IntPtr parent, EnumWindowProc callback, IntPtr data);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetClientRect(IntPtr window, out WindowRect rect);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr window, out WindowRect rect);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ScreenToClient(IntPtr window, ref WindowPoint point);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW",
+      SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(IntPtr window, uint message,
+      IntPtr wparam, IntPtr lparam, uint flags, uint timeoutMilliseconds, out IntPtr response);
+
+    private static List<IntPtr> FindNotificationToolbars() {
+      HashSet<IntPtr> result = new HashSet<IntPtr>();
+      IntPtr taskbar = FindWindow("Shell_TrayWnd", null);
+      IntPtr notification = taskbar == IntPtr.Zero ? IntPtr.Zero
+        : FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+      IntPtr overflow = FindWindow("NotifyIconOverflowWindow", null);
+      foreach (IntPtr owner in new[] { notification, overflow }) {
+        if (owner == IntPtr.Zero) continue;
+        EnumChildWindows(owner, (child, unused) => {
+          StringBuilder kind = new StringBuilder(96);
+          if (GetClassName(child, kind, kind.Capacity) > 0
+              && String.Equals(kind.ToString(), "ToolbarWindow32", StringComparison.Ordinal))
+            result.Add(child);
+          return true;
+        }, IntPtr.Zero);
+      }
+      return result.ToList();
+    }
+
+    // New Windows 11 taskbars use XAML instead of ToolbarWindow32.
+    // Restrict any synthetic mouse moves to the actual notification rectangle,
+    // never the full taskbar (which also contains unrelated applications).
+    private static List<NotificationHost> FindModernNotificationHosts() {
+      List<NotificationHost> result = new List<NotificationHost>();
+      IntPtr taskbar = FindWindow("Shell_TrayWnd", null);
+      if (taskbar == IntPtr.Zero) return result;
+      IntPtr notification = FindWindowEx(taskbar, IntPtr.Zero, "TrayNotifyWnd", null);
+      WindowRect bounds;
+      if (notification == IntPtr.Zero || !GetWindowRect(notification, out bounds)
+        || bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top
+        || bounds.Right - bounds.Left > 1000 || bounds.Bottom - bounds.Top > 600)
+        return result;
+      result.Add(new NotificationHost { Window = notification, ScreenArea = bounds });
+      IntPtr bridge = FindWindowEx(taskbar, IntPtr.Zero,
+        "Windows.UI.Composition.DesktopWindowContentBridge", null);
+      if (bridge != IntPtr.Zero)
+        result.Add(new NotificationHost { Window = bridge, ScreenArea = bounds });
+      return result;
+    }
+
+    // Read-only: checks how Explorer exposes its tray on the actual Windows
+    // desktop; does not send input or stop any application.
+    private static int ProbeTray() {
+      try {
+        int traditional = FindNotificationToolbars().Count;
+        int modern = FindModernNotificationHosts().Count;
+        Output(new Dictionary<string, object> {
+          { "notificationToolbars", traditional },
+          { "modernNotificationHosts", modern },
+          { "refreshSupported", traditional + modern > 0 },
+          { "realCursorMoved", false }
+        });
+        return 0;
+      } catch { return Fail("tray-probe-unavailable", 65); }
+    }
+
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateWindowEx(uint extendedStyle, string className,
+      string windowName, uint style, int x, int y, int width, int height,
+      IntPtr parent, IntPtr menu, IntPtr instance, IntPtr parameter);
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyWindow(IntPtr window);
+
+    // Native fixture: send a WM_MOUSEMOVE to a message-only STATIC window, so
+    // the send primitive is tested without interacting with Explorer or DSH.
+    private static int ProbeHover() {
+      IntPtr window = CreateWindowEx(0, "STATIC", "", 0, 0, 0, 1, 1,
+        new IntPtr(-3), IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+      if (window == IntPtr.Zero) return Fail("tray-hover-fixture-unavailable", 66);
+      try {
+        int sent = SendNotificationHover(window, 0, 0);
+        Output(new Dictionary<string, object> {
+          { "syntheticMouseMoveSent", sent == 1 },
+          { "cursorRelocationUsed", false },
+          { "explorerNotContacted", true }
+        });
+        return sent == 1 ? 0 : 67;
+      } finally { DestroyWindow(window); }
+    }
+
+    private static int SendNotificationHover(IntPtr window, int x, int y) {
+      IntPtr response;
+      int packed = ((y & 0xffff) << 16) | (x & 0xffff);
+      return SendMessageTimeout(window, WmMouseMove, IntPtr.Zero,
+        new IntPtr(packed), SmtoAbortIfHung, 50, out response) != IntPtr.Zero ? 1 : 0;
+    }
+
+    private static int RefreshStaleNotificationIcons() {
+      int delivered = 0;
+      // Avoid blocking the restart if Explorer is busy or an alternate taskbar
+      // is installed; bounded no-click messages are not proof of visual cleanup.
+      Stopwatch elapsed = Stopwatch.StartNew();
+      try {
+        List<IntPtr> legacy = FindNotificationToolbars();
+        if (legacy.Count > 0) {
+          foreach (IntPtr toolbar in legacy) {
+            WindowRect rect;
+            if (!GetClientRect(toolbar, out rect)) continue;
+            int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+            if (width <= 0 || height <= 0 || width > 4096 || height > 4096) continue;
+            int remaining = 96;
+            for (int y = 8; y < height && remaining > 0 && elapsed.ElapsedMilliseconds < 2500; y += 16) {
+              for (int x = 8; x < width && remaining > 0 && elapsed.ElapsedMilliseconds < 2500; x += 16) {
+                --remaining;
+                delivered += SendNotificationHover(toolbar, x, y);
+              }
+            }
+          }
+        } else {
+          // Windows 11's icon area is a XAML island. Its InputSite HWND may
+          // have a zero-sized rect; send the same non-click hint to the actual
+          // notification area and its composition bridge using client coords.
+          foreach (NotificationHost host in FindModernNotificationHosts()) {
+            int remaining = 96;
+            for (int y = host.ScreenArea.Top + 8;
+                 y < host.ScreenArea.Bottom && remaining > 0 && elapsed.ElapsedMilliseconds < 2500; y += 16) {
+              for (int x = host.ScreenArea.Left + 8;
+                   x < host.ScreenArea.Right && remaining > 0 && elapsed.ElapsedMilliseconds < 2500; x += 16) {
+                --remaining;
+                WindowPoint point = new WindowPoint { X = x, Y = y };
+                if (ScreenToClient(host.Window, ref point))
+                  delivered += SendNotificationHover(host.Window, point.X, point.Y);
+              }
+            }
+          }
+        }
+      } catch { /* never interfere with Desktop restart */ }
+      return delivered;
+    }
+
+
     [StructLayout(LayoutKind.Sequential)]
     private struct TokenElevationInfo { public int TokenIsElevated; }
 
@@ -85,6 +260,8 @@ namespace DshWechatRestart {
         if (mode == "--probe-task" && args.Length == 2) return ProbeTask(args[1], 0);
         if (mode == "--probe-task-high" && args.Length == 2) return ProbeTask(args[1], 1);
         if (mode == "--probe-identity" && args.Length == 2) return ProbeIdentity(args[1]);
+        if (mode == "--probe-tray" && args.Length == 1) return ProbeTray();
+        if (mode == "--probe-hover" && args.Length == 1) return ProbeHover();
         if (mode == "--probe-long" && args.Length == 3) return ProbeLong(args[1], args[2]);
         if (mode == "--probe-self-delete" && args.Length == 3) return ProbeSelfDelete(args[1], args[2]);
         return Fail("invalid-arguments", 2);
@@ -645,11 +822,17 @@ namespace DshWechatRestart {
         }).ToArray());
         WriteTicket(ticketPath, ticket);
         StopDesktopTree(tree, original.Path);
+        // A dead Electron Tray icon can remain until the next real mouse hover.
+        // Refresh only the notification area before the new app starts.
+        // Record diagnostic on the existing successful ticket write, not in a
+        // second critical-path disk operation while Desktop is stopped.
+        int trayMouseMoveDelivered = RefreshStaleNotificationIcons();
         int newPid;
         LaunchOrReuseDesktop(ticket, out newPid);
         ticket = ReadTicket(ticketPath);
         if (Text(ticket, "phase") != "executing") throw new InvalidOperationException("restart-ticket-replaced");
         Put(ticket, "phase", "restarted");
+        Put(ticket, "trayMouseMoveDelivered", trayMouseMoveDelivered);
         Put(ticket, "newMainPid", newPid);
         Put(ticket, "finishedAt", UtcMs());
         WriteTicket(ticketPath, ticket);
