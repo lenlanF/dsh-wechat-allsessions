@@ -58,6 +58,8 @@ async function fixture(t, options = {}) {
   const sends = [];
   const prompts = [];
   const selections = [];
+  const typingCalls = [];
+  const typingTickets = [];
   const services = {
     settings: { describe: () => [{ ns: 'dsh-wechat-allsessions' }], mutate: async () => { if (options.settingsFail) throw new Error('simulated settings failure'); }, configure: () => {} },
     webServer: { register(route) { registered.push(route); return () => {}; } },
@@ -99,6 +101,7 @@ async function fixture(t, options = {}) {
     async pollLogin() { return options.scanConfirmation ?? { status: 'wait' }; },
     async getUpdates({ signal }) {
       options.pollStarted?.();
+      if (options.getUpdates) return options.getUpdates(signal);
       return new Promise((resolve, reject) => {
         if (signal.aborted) return reject(new Error('aborted'));
         signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
@@ -106,8 +109,25 @@ async function fixture(t, options = {}) {
     },
     async sendText(params) { sends.push(params); return { sent: true }; },
   };
+  if (options.nativeTyping) {
+    transport.getTypingTicket = async args => {
+      typingTickets.push({ user: args.toUserId, hasContext: Boolean(args.contextToken) });
+      if (options.typingConfigError) throw options.typingConfigError;
+      return 'TICKET_PLACEHOLDER';
+    };
+    transport.sendTyping = async args => {
+      typingCalls.push({ user: args.toUserId, typing: args.typing });
+      if (options.typingSendError) throw options.typingSendError;
+      return { sent: true };
+    };
+  }
   const handle = apply(ctx, { enabled: true, broadcastAll: true, includeInternal: true,
-    accountConfigPath, routeStorePath, statePath: stateDir }, { transport, autoStart: options.autoStart ?? false, inventoryPollMs: options.inventoryPollMs ?? 15_000,
+    progressUpdates: options.progressUpdates ?? false,
+    typingIndicator: options.typingIndicator ?? true,
+    accountConfigPath, routeStorePath, statePath: stateDir }, {
+    transport, autoStart: options.autoStart ?? false,
+    inventoryPollMs: options.inventoryPollMs ?? 15_000,
+    pollRecoveryMs: options.pollRecoveryMs,
     desktopRestart: options.desktopRestart, restartMonitorMs: options.restartMonitorMs ?? 30 });
   if (!options.autoStart) await handle.start();
   t.after(() => handle.stop());
@@ -126,7 +146,7 @@ async function fixture(t, options = {}) {
     await route.handler(req, res);
     return res;
   };
-  return { dir, stateDir, routeStorePath, records, handlers, sends, prompts, selections, handle, request };
+  return { dir, stateDir, routeStorePath, records, handlers, sends, prompts, selections, typingCalls, typingTickets, handle, request };
 }
 
 
@@ -277,6 +297,107 @@ test('/models gracefully rejects missing or broken Host model catalog', async t 
   assert.match(f.sends.at(-1).text, /暂时不可用/u);
   assert.doesNotMatch(f.sends.at(-1).text, /secret|private token/u);
   assert.equal(f.selections.length, 0);
+});
+test('WeChat-origin prompt shows native typing and a sanitized DSH tool progress lifecycle', async t => {
+  const f = await fixture(t, { nativeTyping: true, progressUpdates: true });
+  await f.handle.handleInbound(message('/session s1', 'choose-typing'));
+  const start = f.sends.length;
+  await f.handle.handleInbound(message('请分析和检索', 'ask-typing'));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.ok(f.typingTickets.length >= 1);
+  assert.ok(f.typingCalls.some(row => row.typing === true));
+  const observer = f.handlers.find(row => row.eventName === 'session/event').fn;
+  const s = f.records[0];
+  for (const [type, data, surfaceOp] of [
+    ['turn/start', { turn: 77 }],
+    ['user/message', { turn: 77, source: { kind: 'user', rpcId: 'wechat-allsessions-request' } }, 'append'],
+    ['tool/call', { turn: 77, step: 1, name: 'run_shell', arguments: 'PRIVATE_PASSWORD_FILE' }],
+    ['tool/result', { turn: 77, message: { secret: 'PRIVATE_TOOL_OUTPUT' } }, 'append'],
+    ['assistant/message', { turn: 77, step: 2, message: { content: [{ type: 'text', text: '结果已确认' }] } }, 'append'],
+    ['turn/end', { turn: 77, reason: 'completed' }],
+  ]) {
+    observer(s, { type, data, ...(surfaceOp ? { surfaceOp } : {}) });
+  }
+  for (let i = 0; i < 25 && !f.typingCalls.some(row => row.typing === false); i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(f.typingCalls.some(row => row.typing === false), 'turn end must cancel native typing');
+  assert.equal(f.handle.typingActive, 0);
+  const text = f.sends.slice(start).map(row => row.text).join('\n');
+  assert.match(text, /正在处理请求/u);
+  assert.match(text, /正在调用工具/u);
+  assert.match(text, /结果已确认/u);
+  assert.doesNotMatch(text, /PRIVATE|PASSWORD|TOOL_OUTPUT|run_shell/u);
+  const health = f.handle.eventHealth;
+  assert.ok(health.turnStarts >= 1);
+  assert.ok(health.turnEnds >= 1);
+  assert.ok(health.lastFinalApiAcceptedAt);
+});
+
+test('/status reports poll, event and final API acknowledgement without exposing credentials', async t => {
+  const f = await fixture(t, { progressUpdates: false });
+  await f.handle.handleInbound(message('/session s1', 'status-select'));
+  await answer(f.handle.engine, f.records[0], 92, '完成内容');
+  await f.handle.handleInbound(message('/status', 'status-report'));
+  const output = f.sends.at(-1).text;
+  assert.match(output, /微信助手 v/u);
+  assert.match(output, /已绑定：2/u);
+  assert.match(output, /当前回复目标：正在写小说/u);
+  assert.match(output, /原生正在输入：开启/u);
+  assert.match(output, /过程状态通知：关闭/u);
+  assert.match(output, /API 已受理（不代表客户端已展示）/u);
+  assert.doesNotMatch(output, /OWN_CTX|FAKE_ACCOUNT_TOKEN|INBOUND_CTX|context_token/u);
+  const before = f.sends.length;
+  await f.handle.handleInbound(message('/status', 'unauthorized-status', 'stranger'));
+  assert.equal(f.sends.length, before);
+});
+test('multiple stop/start cycles preserve bound broadcasts and create no duplicate session observers', async t => {
+  const f = await fixture(t, { progressUpdates: false });
+  const observers = f.handlers.filter(row => row.eventName === 'session/event');
+  assert.equal(observers.length, 1);
+  for (let turn = 1; turn <= 3; turn++) {
+    await f.handle.stop();
+    await f.handle.start();
+    const previous = f.sends.length;
+    for (const [type, data, surfaceOp] of [
+      ['turn/start', { turn }],
+      ['user/message', { turn, source: { kind: 'user' } }, 'append'],
+      ['assistant/message', { turn, step: 0,
+        message: { content: [{ type: 'text', text: '第' + turn + '次重启后广播' }] } }, 'append'],
+      ['turn/end', { turn, reason: 'completed' }],
+    ]) observers[0].fn(f.records[0], { type, data, ...(surfaceOp ? { surfaceOp } : {}) });
+    for (let k = 0; k < 25 && !f.sends.slice(previous).some(s => s.text.includes('第' + turn + '次重启后广播')); k++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const output = f.sends.slice(previous).filter(s => s.text.includes('第' + turn + '次重启后广播'));
+    assert.equal(output.length, 1);
+  }
+  const status = (await f.request('status')).body;
+  assert.equal(status.eventHealth.turnEnds, 3);
+  assert.equal(status.eventHealth.typingActive, 0);
+  assert.equal(status.broadcastAll, true);
+  assert.equal((await loadRouteStore(f.routeStorePath)).listSessions().length, 2);
+});
+
+test('unexpected getUpdates loop exit relaunches once without duplicate pollers', async t => {
+  let attempts = 0;
+  const f = await fixture(t, { autoStart: true, pollRecoveryMs: 250, getUpdates: signal => {
+    attempts++;
+    if (attempts === 1) {
+      const broken = [message('one', 'x1'), message('two', 'x2')];
+      broken.slice = () => { throw new Error('synthetic polling pipeline failure'); };
+      return { msgs: broken };
+    }
+    return new Promise((_, reject) => {
+      if (signal.aborted) reject(new Error('aborted'));
+      else signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+  } });
+  for (let i = 0; i < 25 && attempts < 2; i++) await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(attempts, 2);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  assert.equal(attempts, 2, 'healthy second poller stays single');
+  assert.equal((await f.request('status')).body.polling, true);
 });
 test('temporary iLink notifyStart failure still starts exactly one WeChat polling loop', async t => {
   let polls = 0;
@@ -913,7 +1034,7 @@ test('scanning another account saves it but does not interrupt an explicitly sel
 test('WeChat /help is handled inside bridge, never posted into the latest DSH conversation', async t => {
   const f = await fixture(t);
   const response = (await f.request('status')).body;
-  assert.equal(response.version, '0.4.16');
+  assert.equal(response.version, '0.4.17');
   assert.equal(response.enabled, true);
   assert.equal(response.broadcastAll, true);
   await f.handle.handleInbound(message('/help', 'wx-help-direct'));

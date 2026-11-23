@@ -174,7 +174,7 @@ test('an explicitly bound conversation broadcasts to the saved WeChat owner with
   await store.bind('session-123',{archived:false,title:'Audit',cwd:'E:/Temp'});
   const sent=[];
   const host=context();
-  const handle=apply(host.ctx,{enabled:true,broadcastAll:true,accountConfigPath:configPath,statePath:stateDir,
+  const handle=apply(host.ctx,{enabled:true,broadcastAll:true,progressUpdates:false,accountConfigPath:configPath,statePath:stateDir,
     routeStorePath:join(dir,'routes.json')},{autoStart:false,
     transport:{notifyStart:async()=>{},sendText:async params=>{sent.push(params);return{sent:true}}}});
   await handle.start();

@@ -1,7 +1,7 @@
 {
   "name": "dsh-wechat-allsessions",
-  "version": "0.4.16",
-  "description": "微信助手：筛选 DSH 未归档普通历史会话，微信端手动绑定、选择回复目标与管理广播。",
+  "version": "0.4.17",
+  "description": "微信助手：未归档历史会话、手动绑定、重启广播恢复、微信输入状态和安全进度通知。",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",

@@ -38,6 +38,48 @@ test('transport retains help paragraphs in the outgoing WeChat JSON payload', as
   assert.ok(requests[0].msg.item_list[0].text_item.text.includes('\n\n'));
 });
 
+test('getconfig/sendtyping uses documented iLink ticket and status without message text', async () => {
+  const calls = [];
+  const api = createWeixinTransport({ fetchImpl: async (url, init) => {
+    const u = String(url);
+    const body = JSON.parse(init.body);
+    calls.push({ endpoint: u.split('/').at(-1), body, auth: init.headers.Authorization });
+    return { ok: true, json: async () => u.endsWith('/getconfig')
+      ? { ret: 0, typing_ticket: 'PRIVATE_TICKET' } : { ret: 0 } };
+  } });
+  const ticket = await api.getTypingTicket({ token: 'PRIVATE_TOKEN', toUserId: 'owner',
+    contextToken: 'PRIVATE_CONTEXT' });
+  assert.equal(ticket, 'PRIVATE_TICKET');
+  await api.sendTyping({ token: 'PRIVATE_TOKEN', toUserId: 'owner', ticket, typing: true });
+  await api.sendTyping({ token: 'PRIVATE_TOKEN', toUserId: 'owner', ticket, typing: false });
+  assert.deepEqual(calls.map(c => c.endpoint), ['getconfig', 'sendtyping', 'sendtyping']);
+  assert.equal(calls[0].body.ilink_user_id, 'owner');
+  assert.equal(calls[0].body.context_token, 'PRIVATE_CONTEXT');
+  assert.equal(calls[0].body.base_info.channel_version, '2.4.6');
+  assert.equal(calls[1].body.status, 1);
+  assert.equal(calls[2].body.status, 2);
+  assert.equal(calls[1].body.typing_ticket, 'PRIVATE_TICKET');
+  assert.ok(calls.every(c => c.auth === 'Bearer PRIVATE_TOKEN'));
+  assert.ok(calls.every(c => !JSON.stringify(c.body).includes('assistant')));
+});
+test('typing accepts a successful empty-body HTTP response without misreporting JSON parse failure', async () => {
+  const api = createWeixinTransport({ fetchImpl: async () => ({
+    ok: true, text: async () => '',
+  }) });
+  const result = await api.sendTyping({ token: 'token', toUserId: 'u',
+    ticket: 'ticket', typing: true });
+  assert.deepEqual(result, { sent: true });
+});
+test('typing refuses missing context, failed provider response, or unsupported status', async () => {
+  const api = createWeixinTransport({ fetchImpl: async () => ({
+    ok: true, json: async () => ({ ret: -14 }),
+  }) });
+  await assert.rejects(api.getTypingTicket({ token: 'x', toUserId: 'u' }), /required/u);
+  await assert.rejects(api.getTypingTicket({ token: 'x', toUserId: 'u',
+    contextToken: 'c' }), /rejected/u);
+  await assert.rejects(api.sendTyping({ token: 'x', toUserId: 'u', ticket: 't',
+    typing: 1 }), /required/u);
+});
 test('getUpdates sends a cursor and login QR endpoint is unauthenticated', async () => {
   const calls = [];
   const fetchImpl = async (url, options) => {

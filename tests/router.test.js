@@ -59,6 +59,7 @@ test('discovery never creates a binding; only bind() persists one', async () => 
 });
 test('parseRouteCommand covers session/list/clear', () => {
   assert.deepEqual(parseRouteCommand('/session s1'), { kind: 'session', sessionId: 's1' });
+  assert.deepEqual(parseRouteCommand('/status'), { kind: 'status' });
   assert.deepEqual(parseRouteCommand('/list'), { kind: 'list', page: 1 });
   assert.deepEqual(parseRouteCommand('/list -p 2'), { kind: 'list', page: 2 });
   assert.deepEqual(parseRouteCommand('/session'), { kind: 'session-list', page: 1 });
