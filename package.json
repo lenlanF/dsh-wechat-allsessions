@@ -1,6 +1,6 @@
 {
   "name": "dsh-wechat-allsessions",
-  "version": "0.4.18",
+  "version": "0.4.19",
   "description": "微信助手：手动绑定与广播、微信输入状态、工具进度、静默重启与托盘幽灵图标修复。",
   "license": "MIT",
   "type": "module",
@@ -47,8 +47,8 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/schemastery": "~3.19.0"
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/schemastery": "^3.19.0"
   },
   "repository": {
     "type": "git",
