@@ -1,262 +1,244 @@
 # 微信助手（dsh-wechat-allsessions）
 
-**v0.5.1 · DeepSeek Harness 微信 iLink 插件**
+**v0.5.2 · DeepSeek Harness（DSH）插件 · 微信 iLink 桥接**
 
-微信助手自动绑定 DSH 中所有**未归档的普通用户会话**（包括冷态旧会话，排除子代理内部任务和空白占位会话），新会话自动纳入并广播最终消息；会话归档后自动解绑并清除指向它的回复路由。微信普通文字在没有可用回复会话时自动新建 DSH 会话；也可发送 `/new` 手动新建。`/session remove <会话ID>`、`/session clear` 或设置页可清理绑定，被清理的会话不再自动绑定（`/session add <会话ID>` 可手动恢复）。
+把 DSH Host 里的会话事件桥接到微信 iLink：任务开始、最终回答、模型异常都能在微信收到；微信发来的文字也能直接进入指定的 DSH 会话，没有可用会话时自动新建。插件常驻 DSH Host 进程，不依赖 DSH 网页/客户端窗口一直打开。
 
-为兼容旧版数据，原 npm 包名、插件标识、配置命名空间、HTTP 接口前缀及 GitHub 仓库名称仍为 **dsh-wechat-allsessions**。**微信助手只是显示名称，不要将 Cordis ID 修改成中文。**
+---
 
-## 核心功能
+## 一、项目是什么
 
-### 0.5.1 广播断线恢复（微信上下文超时）
+### 1. 思路
 
-微信 iLink 的 `context_token` 会在一段时间没有收到用户消息后过期，`sendmessage` 返回 `errcode -14 / session timeout`，表现为任务跑完却没有广播到微信。现在发送遇到 -14 会先自动**不带 context_token 重试一次**；若仍被微信拒绝，则把这条最终回复暂存在内存队列里（每个收件人最多 20 条），状态页 `broadcastReady` 变为 false，发送日志记为 `stale-token`。**只要用户再给机器人发任意消息（例如 /help）**，插件会保存新的 context_token 并立即补发队列里的回复，随后广播恢复。DSH 窗口关闭/最小化到托盘、Web 客户端断开重连都不会停止 Host 内的插件和广播；彻底退出 DSH 后重新打开，插件随 Host 自动启动并重新连接微信轮询。
+DSH 负责执行 Agent 会话，微信负责随身通知与遥控。本项目在 DSH Host 内注册一个全局会话观察者，把“会话开始工作、完成回答、模型异常”三类关键节点压缩成少量文字发到微信；同时把微信消息转成 DSH 提示词。
 
-### 0.5.0 自动绑定、归档解绑、绑定清理与自动新建会话
+核心原则：
 
-- **自动绑定**：启动时、每 15 秒目录同步以及 `session/event` 新会话事件都会把未归档的普通会话加入绑定清单，广播默认开启；归档、子代理、空白会话不自动绑定。已有会话的静音偏好保留。
-- **归档自动解绑**：DSH 明确归档后立即解除绑定并清除指向它的微信回复路由；恢复未归档后自动重新绑定（广播恢复默认开启）。目录里缺席不等于归档，归档状态未核实或目录不完整时不会自动绑定或解绑。
-- **清理绑定**：微信 `/session remove <会话ID>` 解除单个，`/session clear` 清空全部；设置页每个会话有「解除绑定」和「清空全部绑定」。被清理的会话记入排除名单，不会被自动绑定反复加回；`/session add <会话ID>` 可重新手动绑定。
-- **自动发起新会话**：`/new` 调用 DSH `sessionController.create` 新建会话并设为回复目标；普通文字没有可用回复会话时也会自动新建、绑定并提交该消息。创建失败会明确回复失败，不会假装发送成功。
-- **命令变化**：`/new` 不再是 `/clear` 的别名；`/clear` 只清除当前回复选择，保留绑定。旧版 0.4.15–0.4.19 的手动绑定行为见下方历史说明。
+- **少打扰**：每个回合只广播一句“已开始思考。”，不逐条播报工具调用、工具返回或分析阶段，不转发内部推理、工具参数和工具结果。
+- **结果必达**：回合正常完成后广播最终文字回复；模型异常、限流、额度不足、超时、网络/认证错误也广播到微信；微信会话超时（context_token 过期）时暂存待补发，用户下次发消息立即补发。
+- **自动但可清理**：自动绑定未归档的普通会话；归档自动解绑；支持微信命令和设置页清理绑定，清理过的会话不会被自动加回。
+- **安全边界**：只有绑定的微信所有者或显式配置的受信任用户能操作；本机 HTTP 管理接口只接受回环访问并校验 Origin；微信凭据不写入日志、不返回界面。
 
-### 0.4.18 Windows 托盘幽灵图标修复
+### 2. 实现
 
-DSH Desktop 关闭主窗口只是隐藏至托盘（不是退出），其正常退出会主动调用 Electron Tray 的销毁接口。微信 `/restart` 为保持无人值守、静默、独立的重启能力，会安全终止原 Desktop 进程树；Windows Explorer 可能在旧进程被强制结束后仍显示失效通知图标，直到鼠标移过。
-
-重启助手现在在**验证旧安装路径所有进程全部退出后、新主实例启动前**，以 Win32 `WM_MOUSEMOVE` 非点击消息通知 Explorer 的托盘区域刷新。兼容旧版 `ToolbarWindow32` 和较新 Windows 11 的 `TrayNotifyWnd` + XAML `DesktopWindowContentBridge`，并限定于托盘矩形，超过时限即放弃清理、不影响 DSH 启动。**不会移动真实鼠标、重启 Explorer、改变任务栏固定项、触发弹窗或额外创建常驻任务。** 将发送成功的消息数作为无敏感数据的诊断值 `trayMouseMoveDelivered` 保存于成功重启的票据；消息发送成功不等于已确认图标在屏幕上消失。
-
-原生工具新增只读 `--probe-tray` 检测当前 Windows 托盘窗口结构，以及用消息专用窗口验证 P/Invoke 的 `--probe-hover`，两者均不会重启或修改 DSH。真实图标消失效果仍以升级后的实际 `/restart` 观察为准。
-
-### 0.4.17 重启后的广播恢复与微信实时状态
-
-- **连续重启后广播恢复**：增强 DSH `session/event` 订阅后的回合状态恢复。即使新 Host 未观察到原回合的 `turn/start`，也能在随后事件允许时重建最终回复；若事件尾部仍可从该会话读取，则从**当前会话自身**的有限历史恢复，阻止重复 `turn/end` 导致重发。微信轮询异常退出后由同一个控制器自动延迟重启，确保同账号只保持一个接收轮询任务。已有手动绑定、广播偏好、微信用户回复目标不会因此改变。
-- **原生正在输入**：微信 iLink `getconfig` 获取仅驻内存的 `typing_ticket`，`sendtyping` 发送输入开始、刷新和取消，适用于已绑定并允许广播的会话及用户主动微信提问。模型回合结束、提示词被拒绝、插件停止、超时等情况停止输入；是否显示取决于微信客户端与接口响应。
-- **过程播报**：默认开启 `progressUpdates`，仅播报「正在处理、正在分析、调用工具、工具返回」等阶段，单回合最多 5 条并限频。绝不转发模型内部推理原文、工具调用参数、工具执行结果、令牌或隐私内容。设置页可分别关闭 `typingIndicator` 与 `progressUpdates`。
-- **微信命令 `/status`**：受信任账号可查看接收轮询、有效绑定与广播开关、活动回合、最近 DSH 事件、最近回合完成、微信最终回复 API 受理情况。「API 已受理」不代表微信客户端已展示；失败记录使用安全原因代码，不包含凭据。
-- **验收边界**：离线回归和双机隔离测试不会发送真实微信消息；实际安装版本、事件产生及微信客户端可见状态仍需在部署后验证。重启期间完全没有被新 Host 接收到的历史事件不能臆测为已广播。
-
-### 0.4.16 `/list` 对齐 DSH 客户端默认可见会话
-
-v0.4.15 将 `sessionController.list()` 原始完整目录直接展示，导致已归档会话、子代理内部执行会话（例如自动化任务的 `Goal: ...`、`Complete ...` 等）和空白占位会话混入 `/list`。v0.4.16 修正为**只展示普通、未归档的用户会话**，包括未广播、尚未绑定的冷态历史会话。
-
-筛选依据是 DSH Host 的正式元数据而非标题语言或关键词：归档状态取 `workspaceRegistry.archivedSessionIds`（并保守考虑条目明确的 archived=true）；`origin === 'subagent'` 属子代理子会话，`blank === true` 属空白占位会话，均排除。普通 fork 即使拥有 `parentSessionId`，只要不是 subagent 且未归档就仍然显示。正常英文标题照常保留。
-
-`/list`、`/list -p 2` 在**过滤后**计数和分页；`/session add <会话ID>` 只能从同一可见结果中绑定，不能绕过隐藏规则直接按 ID 绑定。无法核实归档登记或读取完整目录时拒绝新绑定，也不假称目录完整。已绑定会话只在 `/session` 中列出，旧的绑定、广播开关、回复选择和账号数据均不修改。
-### 0.4.15 完整历史会话发现与显式手动绑定
-
-这次将 DSH 的**会话发现**、微信助手的**绑定清单**和**回复目标**分成三层独立状态，修复从未广播、没有加载到内存的旧会话无法被 `/list` 找到的问题。
-
-- `/list` 或 `/sessions`：查询官方 Host `sessionController.list({}, signal)` 的**完整持久化会话目录**，包括冷态旧会话、未绑定会话和已归档会话；每条显示标题、完整会话 ID、绑定/归档标记。每页 20 条，使用 `/list -p 2` 翻页。该查询只读会话元数据，不加载 Agent、不提交模型请求。
-- `/session`：**仅**列出微信助手已绑定的会话和广播开关。支持 `/session -p 2`。它不会复制 `/list` 的全部发现结果。
-- `/session add <会话ID>`：由可信微信用户明确绑定指定的**未归档普通会话**。绑定后该会话的广播开关默认开启（保留以前手动关闭的偏好），并提供下一步 `/session <会话ID>` 的完整命令；**绑定本身不切换当前回复目标**。
-- `/session <会话ID>`：仅能从已绑定、未归档的会话中选择回复目标。未绑定会话即使出现在 `/list` 也不能直接发送提示词或启用广播。归档、子代理、未知与无法确认归档状态的会话均拒绝手动绑定。
-- 发现新会话或旧会话的轮询、`session/event`、广播事件不会暗中写入绑定表。曾经未广播的历史会话不会因发现而开始广播。原本明确绑定的会话继续维持其偏好，旧版本 sessions.json 的 v1 选择、v2 关闭过的广播会按 v3 记录迁移；历史上仅自动发现的条目不再冒充人工绑定。
-
-历史归档状态由 DSH `workspaceRegistry.archivedSessionIds` 判定；如果该服务不可用，不会猜测归档状态并自动绑定。临时目录读取失败时，`/list` 明确报错，而 `/session` 保存的已绑定清单和微信轮询仍可正常使用。旧 `ctx.sessions.list()` 只能看到已加载会话，不再作为完整历史目录来源。
-### 0.4.14 微信模型列表可直接使用，费率来源统一
-
-`/models list` 按 DSH Host **真实 Provider** 分组，标题直接标示渠道 ID；每个模型先显示模型名称及有依据的倍率，再另起一行给出可复制的**完整微信命令**，例如：
-
-    【Loomy · 渠道ID：loomy】
-    14. Spark-X2.6 正式版 · 倍率 x2.5
-    /models loomy spark-x2.6
-
-不再需要从中文名称、括号和模型 ID 自己拼出两个参数；即使名称与 ID 相同，也完整显示选择命令。`/models list -c` 显示每个 Provider 的精确查询命令；维持 25 个模型一页及 `/models list -p 2` 翻页，不引入受目录顺序变化影响的编号即切换。
-
-费率严格来自 **Host 实时模型目录**：优先读取官方模型条目 `badge.text`（WPS 灵犀等适配器发布倍率），否则读取名称末尾明确的 `x2.5`、`(x2.0)`、`（x0.8）`、`· x0.00`。明确数值标记为渠道/积分**倍率**，不冒充金额或 Token 单价；不会将 `Spark-X2.6` 这类型号版本误认成倍率。聚合路由的 `x?` 将从名称中去除；AutoFree 标为动态免费池（无固定倍率），路由链提示以实际执行渠道为准，其它无可靠倍率的模型不猜测数字。未显示倍率**不等于免费**。
-
-保留 v0.4.13 Provider 归属边界：聚合路由的自主模型、内部复用与路由链只属于 `native-router`，不与其它独立 Provider 互转。会话模型选择仍通过 Host `selectModel()` 以精确 Provider/Model ID 执行。
-### 0.4.13 修正聚合路由与真实 Provider 边界
-
-`/models` **只把 Host `modelCatalog().groups` 里的 Provider ID 作为渠道身份**。`native-router` 是一个独立 Provider：它自己实现的模型、AutoFree、路由链、账号池以及它内部复用其它来源的模型，全部仍显示在 `native-router` 下；内部 `direct:来源:模型` 只是该 Provider 的模型 ID，不自动转成另一个 Provider，也不改变其原始模型 ID。`/models list -c` 不再重复虚构聚合内部来源为独立渠道。
-
-只有另一个 Provider 本身也在 DSH Host 注册且目录有模型时，才单独出现在渠道列表。即使与聚合路由内部来源同名，也按**各自独立的 Provider ID 和精确模型 ID**选择，不做互转或复用假设。旧版来源别名操作被取消，发送 `/models list -c` 查看真实渠道后再选模型。
-
-### 0.4.12 微信 /models 模型目录与会话切换
-
-直接使用 DSH Host sessionController.modelCatalog() 返回当前可路由 Provider 与模型（而不是静态清单），再通过 sessionController.selectModel({ sessionId, provider, model }) 修改微信当前选定的 DSH 会话，不会把 /models 当普通 AI 提问，也不需要额外账号。仅接受已绑定账号所有者或显式信任的用户。
-
-命令：/models list（所有模型）、/models list -c（所有渠道）、/models list <渠道ID>（指定渠道）、/models <渠道ID> <模型ID>（切换当前 DSH 会话）。页面一次最多 25 项，可通过 /models list -p 2 或 /models list <渠道ID> -p 2 翻页。聚合路由内部 `direct:...`、`chain:...`、`autofree` 等模型始终保留原 ID，必须通过 `/models native-router <精确模型ID>` 选择；不会被解释为其他已注册渠道。
-
-费率依据：DSH 通用目录没有统一计费字段，不凭空编造价格。聚合路由原生适配器在模型名称里明确提供 x0.00 等真实倍数时单独显示“倍率”，不把积分倍率误写为货币/token 单价。目录只显示 Host 实际返回的渠道和模型；选择失败、会话不存在或目录不可用时绝不假报成功。
-
-**DSH 已有行为**：selectModel() 在设置指定会话模型的同时，还会异步保存为新会话默认模型。其他已存在会话不直接受影响，但新会话可能继承这一默认值；正在执行的步骤沿用已捕获模型，新选择从后续调用生效。
-
-### 0.4.11 区分进程身份单元测试与 WMI 环境集成测试
-
-修复 DSH Runner 中 `--probe-identity <Node 测试进程 PID>` 因 WMI 不可见而导致的假失败。新增 `--probe-identity fixture`，用固定的模拟身份校验父 PID 变更、PID 复用和路径不匹配，不依赖运行器进程生命周期；原有真实 PID/WMI 集成检查保留为独立测试，仅在明确收到 `probe-process-unavailable`（退出码 62）时标注环境限制并跳过该集成用例，不吞掉其他错误。
-
-**未放宽任何实际 `/restart` 安全判断**：生产重启仍按 PID、可执行文件路径、创建时间和进程句柄检查，保留旧进程清理、唯一主实例及微信完成回执门禁。本次修复不需要更换正在运行的 v0.4.10 来解决实际重启故障。
-
-### 0.4.10 Windows 进程真实身份校验与动态进程树处理
-
-修复真实 DSH Desktop 重启时 \`desktop-process-changed\` 中断：Electron 渲染进程会在关停过程中自行退出、重建，Windows PID 也可能被重复分配。旧逻辑将父 PID 作为不变身份，导致正常子进程变化被误判。新实现以**PID + 完整可执行路径 + WMI 创建时间**绑定原进程；对即将终止的进程额外检查已打开进程句柄的创建时间，防止检查与结束之间发生 PID 复用而误杀其他程序。已消失或更换身份的进程跳过，不允许仅凭 PID 相同执行终止。
-
-重启前和新 Host 验收时使用创建时间核对旧进程身份；结束旧树后额外扫描同一安装路径是否有新衍生的残留进程，未清空绝不启动第二个 Desktop。新辅助程序保持 GUI PE 子系统、无控制台窗口、无常驻执行器和一次性临时任务；微信完成通知继续要求新进程稳定、旧进程清零、临时资源清零及轮询真正恢复。
-
-### 0.4.9 匹配 DSH Desktop 原有管理员权限，修复真实重启失败
-
-在 Windows 实机中发现：虽然 DSH Desktop 主进程运行于管理员令牌，旧版一次性重启任务却无条件按普通权限创建，导致可以启动执行器但不能完整结束 Desktop 进程树。新版只读核验**正在运行的 Desktop 根进程的实际 TokenElevation**，并使用完全相同权限级别创建一次性工作任务及 Desktop 启动任务；如无法安全确认目标权限，直接拒绝重启。不会弹 UAC、CMD 或 PowerShell 窗口，也不会给普通权限的 Desktop 不必要地提升权限。
-
-同时，结束 Electron 子进程时仅忽略“检查时存在、操作时已经消失”的安全竞态；进程仍在却拒绝退出时必须报错停止，并以不含账号、路径和密钥的失败代码记录到重启状态。原有唯一主进程检查、旧进程清零、无临时任务、无额外轮询及微信重启回执门禁保持不变。
-
-### 0.4.8 修复 Desktop 重启后的微信轮询启动失败
-
-实机重启后曾出现 Desktop 新主进程和 Host 都正常、微信账号已加载，但消息轮询未启动，导致重启回执一直停留在 \`restarted\`。启动链中 \`notifyStart\` 网络调用失败会直接中断 \`pollLoop\` 初始化，这是可复现的结构性缺陷。现将启动通知作为尽力而为的操作；如果该通知发生瞬时网络/服务端失败，仍启动**唯一一套**原有 \`getUpdates\` 轮询，由既有错误重试机制恢复微信通道。只有 \`getUpdates\` 真正成功后才允许发送重启完成回执。不会额外运行监护程序、重复模型调用或多重消息轮询；停止状态下禁止重新启动轮询。
-
-### 0.4.7 原生无控制台重启与双重清理
-
-彻底移除 /restart 运行链上的 CMD/PowerShell 启动方式。插件随包携带一个 **Windows GUI 子系统（PE subsystem 2）原生辅助程序**，检查进程、创建一次性计划任务、校验清理均直接调用该程序，不会创建命令行控制台窗口。计划任务以当前用户交互令牌运行，不提权、不改变账号权限。
-
-重启执行器不会把新 Desktop 当作自己的子进程启动。它先停止并核验旧 Desktop 的同安装路径进程树，然后由 Windows 任务计划程序**直接把原安装目录中的 DeepSeek Harness.exe 作为独立任务动作启动**。这避免短命执行器退出时把新 Desktop 一并终止。新 Desktop 任务使用无时间上限，防止任务计划程序在几分钟后误杀仍正常运行的应用。
-
-资源清理分两层：正常情况下，新 Host 在微信连接和收发恢复后，删除工作任务、Desktop 启动任务及备用清理任务；若新 Host 未能正常启动，唯一的三分钟单次清理触发器会自行清除临时任务，不会周期重试。任务定义被删除不会终止正在运行的 Desktop；该行为已在 Windows 隔离环境验证。最终回执前必须确认旧 PID 全部消失、工作执行器退出、临时任务全部删除、当前仍是同一个新 Desktop 主进程。任何一项未通过都不发送成功通知。
-
-重启流程不调用模型、不增加微信轮询、不留下常驻代理或监护进程。插件包包含辅助程序和可复现的 Windows 构建脚本 \`npm run build:restart-helper\`。
-
-
-### 0.4.5 重启状态持久化及失败自动恢复
-
-实际运行中发现 Windows PowerShell/.NET Framework 的 \`File.Replace\` 第三个参数不能为 null，否则重启监护程序可能已切换 Desktop，却无法写回“重启完成”状态。现改为使用非空备份路径原子替换，并在成功后清理备份文件。
-
-重启进程树时，子进程有可能在检查与结束之间自行退出；现在能安全跳过已退出的进程。如 Desktop 已自行重新启动，不会重复启动第二个应用。新 Host 还能自动恢复“已重启但尚未回执”的有效请求：必须确认旧 PID 已退出、新 PID 为同一安装程序、微信通信恢复正常，才发送完成通知。
-
-### 0.4.4 修复多级 Desktop 进程误判
-
-原版只排除包含 \`--type=\` 的 Electron 子进程，但有的 DSH 正式版 Host/Node Worker 仍使用 \`DeepSeek Harness.exe\` 名称且没有该参数，导致将多个子进程误认为桌面主程序，微信 /restart 提示“无法安全定位”。现改成遍历同名 exe 的 PID/父 PID 关系，**只选择唯一的最上层根进程**，任何无根或多根不明情况仍拒绝动作。增加失败类别说明（主程序未运行、根进程不唯一、安装包不存在、重启状态读写失败、确认消息失败），不再把所有错误都错误归类为主进程找不到。
-
-### 0.4.3 微信远程重启 DSH Desktop
-
-微信发送 **/restart**，微信助手首先校验发送者必须是已绑定账号本人或显式受信任的用户，然后确认本机正在运行的 DeepSeek Harness Desktop 主进程。它先回复“正在重启”，把请求及回执目标持久化，随后调用随插件发行的 Windows 一次性重启监护程序。监护程序只针对独立、可确认的 Desktop 主进程，核实其安装包存在，停止旧 Desktop 主进程并启动**同一 exe**，等待新主进程出现。新 Host 加载微信助手后，会读取持久请求；确认已是不同的主进程 ID、账号和回信上下文可用，才会向微信发送“✅ DSH Desktop 已完成重启”。
-
-**技术限制**：DSH Desktop v0.2.2-rc.3 的原生 app.relaunch() 入口仅属于 Electron 主进程；开发菜单由 !app.isPackaged 控制，正式安装版并未向 Host 插件开放此接口。微信助手不修改 DSH 官方安装文件，也不宣称调用了不存在的 IPC。0.4.3 当时使用的 PowerShell 重启驱动已在 0.4.7 移除，现由随包发行的 Windows GUI 子系统辅助程序负责重启。由于无法调用原生平滑重启入口，当前实现会**强制终止旧 Desktop 主进程**并启动原安装程序，而非正常 app.relaunch()，可能使运行中的任务或未保存内容中断，只应在需要时发送 /restart。
-
-### 0.4.2 设置页自适应布局与账号移除
-
-「连接状态与扫码」四项统计由固定横排改为窄宽度自动换行的网格，避免末尾「轮询」卡片溢出；账号条目、状态标签和操作按钮支持窄屏换行。「移除」按钮可解除任意微信账号在本插件内的绑定，操作前弹出确认，成功后立即刷新账号清单。对于当前正在收发的账号，会先停止长轮询，再从账号列表中移除；若仍有账号则预设第一个剩余账号作为下次启动的收发目标。移除最后一个账号后界面显示空列表，扫码仍可重新绑定。
-
-注意：移除的是**微信助手本身的绑定记录**，不删除 DSH Host 的凭据，也不撤销微信服务端授权，以免破坏其他插件复用的登录态。账号记录使用串行化、独立临时文件及原子替换写入，移除失败保留原记录；移除当前账号后需重启 DSH Host 才能使回退账号生效。
-
-### 0.4.1 完整句截断与续接命令保护
-
-微信消息现在优先按**完整句子或完整行**组织发送，不会因为固定 1500 字节上限在一句话中间、/session 命令或会话 ID 中间硬切。正文超过 4000 字符时，在完整句末尾截断，明确标注后续正文已省略。消息数量上限不足时，仍保留最后一条完整的续接命令，并明确说明有内容未发送。单句、代码行或命令本身超过每条消息上限时，不发送不完整片段，改用截断提示，避免误导读者。
-
-### 0.4.0 帮助排版及账号/会话清单核查
-
-微信 /help 命令改为短句独立段落，微信端每个指令与说明独占一段；不再把多个指令挤在同一个连续文本块。
-
-设置页拆分 **已保存微信账号数**、**实际长轮询账号数**、**DSH 服务可见会话数**，列出全部保存在本插件账号文件中的账号（不含令牌及用户 ID）。可指定一个收发账号，保存后重启 Host 生效；目前**只有一个账号可同时担任该插件的消息接收器**，另外已保存的账号不是在线状态，也不代表其他第三方插件的账号已接入。新扫码不会抹掉其他已保存账号。
-
-会话服务返回的数组、Map、字典或分页列表现在采用统一读取逻辑；当数据为部分页面、未知格式，或服务未声明完整性时**不根据“本次没看到”归档其他会话**。设置页展示清单来源、每次返回条数及全量确认状态。此“会话数量”不是操作系统进程数，也不能把本机磁盘历史快照一概认作当前未归档对话。
-
-
-
-### 0.3.1 专项修复：微信主动提问不回传
-
-已验证旧 DSH Profile 可能仍安装 v0.1.0，并在 cordis.patch.yml 中将 enabled、broadcastAll、includeInternal 显式设为 false。**只更新 GitHub 仓库不会更新本机正在使用的插件**。需核对 Profile 的实际安装版本、启停配置与真正运行的 DSH 实例。新版收到微信 /help 会在助手内部直接回传帮助说明，绝不会转成提示词提交给“最新对话”。
-
-微信主动发送普通消息后，通过会话 ID 绑定正确 DSH 对话；该回合完成的回答会按微信用户的上下文令牌回传。/status 新增 version、enabled、broadcastAll 与微信命令回传成功/失败记录（仅保留状态及原因，不写实际微信 ID、令牌和命令文本）。插件设置页显示正在运行的版本，以便发现安装/运行版本不一致。
-
-**离线测试不等于真实运行环境验证。** 如果微信 /help 仍被写进 DSH 对话而不是由插件直接回复，说明当前微信消息入口并未正确启用最新版助手；要先定位真正接收消息的组件，避免两个 iLink 消费者同时读取同一个账号。
-
-
-- **自动绑定与归档解绑**：启动、周期同步和会话事件自动绑定未归档普通会话；归档自动解绑并清除回复路由。
-- **自动广播**：全局开关默认开启，所有已绑定且未归档的会话具备广播资格；新绑定默认开启，可单独静音且重启后保留。
-- **绑定清理**：`/session remove`、`/session clear` 与设置页解绑按钮；清理过的会话不再自动绑定。
-- **自动新建会话**：`/new` 或没有可用回复会话时的普通文字，自动创建并绑定新 DSH 会话。
-- **清晰的消息头**：先显示“对话ID”“对话标题”，再显示本轮最终回复；末尾可选续接提示。
-- **独立回复路由**：`/session` 查看绑定清单，`/session <会话ID>` 从中选择回复目标；其他会话广播不会覆盖此选择。
-- **双端同步管理**：设置页按会话切换广播，微信 /broadcast on/off 也能切换；使用同一持久数据。
-- **账号安全**：只有绑定所有者或明确授权的默认微信用户能读取会话、发送命令。微信上下文令牌仅按用户复用，旧 dsh-im 状态只读。
-- **原有配置迁移**：原 sessions.json v1/v2 升级为 v3，保留明确选择的路由与广播关闭偏好，但不再把历史自动发现记录都视为手动绑定。
-
-## 微信命令大全
-
-| 微信消息 | 说明 |
+| 模块 | 作用 |
 |---|---|
-| **/help** | 查看所有指令及使用说明 |
-| **/status** | 查看微信连接、广播、模型执行与最近发送状态 |
-| **/list**、**/sessions** | 列出 DSH 未归档的普通会话（新会话自动绑定）；`/list -p 2` 翻页 |
-| **/session** | 仅列微信助手已绑定的会话；`/session -p 2` 翻页 |
-| **/session add 会话ID** | 手动绑定未归档普通会话，并取消此前的清理排除 |
-| **/session remove 会话ID** | 解除该会话绑定并清除回复路由，之后不再自动绑定 |
-| **/session clear** | 清空全部已绑定会话，之后不再自动绑定 |
-| **/session 会话ID** | 从已绑定会话中选择微信文字所进入的 DSH 回复目标 |
-| **/broadcast list** | 列出所有对话的广播开关 |
-| **/broadcast off 会话ID** | 关闭该会话广播 |
-| **/broadcast on 会话ID** | 开启该会话广播 |
-| **/broadcast on**、**/broadcast off** | 操作当前已选择的会话 |
-| **/broadcast status [会话ID]** | 查看指定（或当前）会话的广播状态 |
-| **/clear** | 清除当前微信回复目标；保留已绑定会话和广播设置 |
-| **/new** | 新建 DSH 会话、自动绑定并设为回复目标 |
-| **普通文字消息** | 提交到已选会话；没有可用回复会话时自动新建并绑定 |
+| `lib/index.js` | DSH 插件入口：会话清单同步、自动绑定、微信命令、广播发送、待补发队列、HTTP 管理接口、启动/停止 |
+| `lib/events.js` | 回合状态机：归并最终文字、单次“已开始思考”通知、模型错误/限流通知、重启后从会话尾部恢复 |
+| `lib/router.js` | 回复路由与绑定持久化（v3：users / sessions / excluded）、命令解析、帮助文本 |
+| `lib/transport.js` | 微信 iLink HTTP 协议实现：登录二维码、长轮询、发消息、正在输入；context_token 过期重试 |
+| `lib/typing.js` | 微信原生“正在输入”状态协调 |
+| `lib/text.js` | UTF-8 安全分段、句子/段落边界、广播消息头与续接命令 |
+| `lib/models.js` | 读取 DSH 模型目录并生成 /models 命令与倍率说明 |
+| `lib/restart.js` + `bin/win-x64/dsh-wechat-restart.exe` | 微信 /restart 静默重启 DSH Desktop（Windows），并清理托盘幽灵图标 |
+| `lib/client.js` | DSH 设置页“微信助手”界面：账号扫码、开关、会话广播/解绑/清空 |
+| `lib/account.js`、`lib/inventory.js`、`lib/qr.js` | 账号配置与凭据、DSH 会话目录归一化、二维码生成 |
 
-### 广播消息示意
+数据位置（默认，可在配置中覆盖）：
 
-~~~text
-对话ID：session-abc
-对话标题：墨界 Inkverse
+- 路由/绑定/排除名单：`~/.dsh/integrations/dsh-wechat-allsessions/sessions.json`
+- 微信账号配置：`~/.dsh/integrations/dsh-weixin/config.json`（token 存 DSH 凭据服务，不写入该文件）
+- 微信运行状态：`~/.dsh/integrations/dsh-weixin/accounts/<botId>/allsessions-state.json`
 
-本次开发任务已经完成，回归测试通过……
+### 3. 有什么用
 
-继续对话：/session session-abc
-~~~
+- 在微信里接收 DSH 任务的**开始、完成、失败/限流**通知，不必一直盯着 DSH。
+- 在微信里直接给 DSH 会话发指令；没有可用回复会话时自动创建新 DSH 会话。
+- 自动管理 DSH 会话绑定：新会话自动绑定、归档自动解绑、解档自动重新绑定。
+- 用微信命令或设置页清理绑定、单独静音某个会话、切换回复目标、切换模型。
+- 支持 DSH Desktop 静默重启（Windows）与重启后的微信通知。
 
-仅对**已绑定且开启广播**的普通会话发送新完成的最终文字回复，不回填旧消息，不传输文件、图片、审批或工具执行过程。已绑定会话的内部/定时完成回合可随原有配置广播；子代理会话不会被自动绑定，被清理的会话不会因目录同步重新纳入广播。微信主动发起且已选定绑定会话的完成回复仍会回传。
+---
 
-## 主要配置
+## 二、最后一次更新（v0.5.2）
 
-| 字段 | 新安装默认值 | 含义 |
+- **思考通知只发一条**：会话正常开始工作时，每个回合只广播一句 `已开始思考。`；不再广播“正在处理请求 / 正在分析 / 正在调用工具 / 工具返回”等过程消息，不转发内部推理、工具参数、工具结果。
+- **模型异常与限流广播**：回合因模型错误结束时，广播安全摘要（限流、额度不足、超时、网络连接、服务异常、认证失败、上下文超长等）；`llm/retry` 的限流/额度重试每个回合最多提示一次（如“模型请求被限流（RATE_LIMIT，HTTP 429），正在自动重试（第 1/3 次）”）。错误文本中的链接、Bearer 令牌和超长随机串会被替换为 `***`。
+- **继承 v0.5.1 的广播恢复**：微信返回 `errcode -14 / session timeout` 时先自动不带 context_token 重试一次；仍失败则把最终回复暂存内存待补发队列（最多 20 条），状态接口 `broadcastReady` 变 false、`pendingBroadcasts` 显示数量；用户下次给机器人发任意消息时立即补发并恢复广播。
+- **继承 v0.5.0 的会话管理**：自动绑定未归档普通会话、归档自动解绑并清除回复路由、解档自动重新绑定；微信 `/session remove <ID>`、`/session clear`、设置页“解除绑定/清空全部绑定”；`/new` 或没有可用回复会话时自动新建 DSH 会话。
+- 版本：`package.json` 与插件运行版本均为 `0.5.2`。
+
+---
+
+## 三、怎么用（相关平台）
+
+**适用平台**
+
+- **DSH Host**：DSH 0.4.x（Desktop / Web 共用 Host 插件机制）；核心插件为 Node.js ESM。Windows 额外提供静默重启与托盘刷新原生辅助程序；其他平台的核心会话/广播/微信命令功能可用。
+- **微信**：通过微信 iLink 机器人（扫码登录）收发；需关闭同账号的 `dsh-im` 等其他 `getUpdates` 消费者，避免抢消息。
+- **配置入口**：DSH 设置 → 插件 → **微信助手**。
+
+### 1. 微信命令
+
+| 命令 | 作用 |
+|---|---|
+| `/help` | 查看帮助（同时刷新微信 context_token，触发待补发广播） |
+| `/status` | 查看连接、轮询、绑定、广播就绪、待补发数量、最近事件/发送记录 |
+| `/list`、`/sessions`（`-p N`） | 列出未归档普通会话（新会话自动绑定） |
+| `/session`（`-p N`） | 列出已绑定会话 |
+| `/session add <会话ID>` | 手动绑定未归档会话，并取消此前的清理排除 |
+| `/session remove <会话ID>` | 解除该会话绑定并清除指向它的回复路由，之后不再自动绑定 |
+| `/session clear` | 清空全部已绑定会话，之后不再自动绑定 |
+| `/session <会话ID>` | 选择微信普通文字要进入的回复会话 |
+| `/new` | 新建 DSH 会话、绑定并设为回复目标 |
+| `/clear` | 只清除当前微信回复目标，保留绑定和广播设置 |
+| `/broadcast on|off <会话ID>` | 开启/关闭指定会话广播 |
+| `/broadcast on|off` | 操作当前回复会话的广播 |
+| `/broadcast status [会话ID]`、`/broadcast list` | 查看广播状态/清单 |
+| `/models list`、`/models list -c`、`/models list <渠道ID>`、`/models <渠道ID> <模型ID>` | 查看模型目录、切换当前会话模型（支持 `-p N` 翻页） |
+| `/restart` | 静默重启 DSH Desktop，完成后微信通知（Windows） |
+| 普通文字 | 发送到已选回复会话；没有可用回复会话时自动新建 DSH 会话并发送 |
+
+### 2. 广播规则
+
+- 未归档普通会话自动绑定并默认开启广播；可在设置页或 `/broadcast off <会话ID>` 单独静音。
+- 回合开始：每个回合最多一条 `已开始思考。`
+- 回合正常完成：广播最终文字回答（开头固定“对话ID / 对话标题”，末尾可选 `/session` 续接命令）。
+- 模型异常/限流：广播错误摘要；限流/额度重试每回合最多提示一次。
+- 归档会话自动解绑；子代理、空白占位会话不自动绑定，也不发“已开始思考”。
+- 微信 context_token 过期导致发送失败：进入待补发队列，用户给机器人发任意消息后立即补发。
+
+### 3. 设置页
+
+DSH 设置 → **微信助手** 可以：启用/禁用插件、全局自动广播、查看已绑定会话、逐个开关广播、**解除绑定**、**清空全部绑定**、扫码绑定微信账号、移除账号、查看运行状态与版本。
+
+---
+
+## 四、部署、安装、运行
+
+### 1. 前置条件
+
+- 已安装并可运行的 DSH 0.4.x（Host 需提供 `sessionController`、`workspaceRegistry`、`credentials`、`webServer` 等服务）。
+- Node.js 22+（运行测试与本地打包需要）。
+- 一个微信 iLink 机器人账号（在设置页扫码绑定）。
+
+### 2. 安装
+
+方式 A：DSH 插件管理器安装 bundle（推荐）
+
+1. 取得发布包 `dsh-wechat-allsessions-<版本>.tgz`（仓库 Releases 或本地 `npm pack`）。
+2. 在 DSH 插件管理器中选择“从本地文件/包安装”，选中该 tgz；或使用插件管理器的 `install_bundle` 接口。
+3. 确认插件已启用并重启/刷新 DSH Host。
+
+方式 B：在 Profile 的 `cordis.patch.yml` 顶层增加 insert 行（不要覆盖已有数组）：
+
+```yaml
+- insert:
+    - id: dsh-wechat-allsessions
+      name: dsh-wechat-allsessions
+```
+
+如需显式配置：
+
+```yaml
+- id: dsh-wechat-allsessions
+  name: dsh-wechat-allsessions
+  config:
+    enabled: true
+    broadcastAll: true
+    typingIndicator: true
+    progressUpdates: true
+    includeInternal: true
+    includeSubagents: true
+    defaultUserId: ""
+    maxChunkBytes: 1500
+```
+
+> 提示：通过 pnpm 安装/更新插件后，如 Profile 中存在未写入 `package.json` 的本地组件链接，可能需要重新建立链接或重启 Host；升级前建议备份 `sessions.json` 与现有配置。
+
+### 3. 配置项
+
+| 字段 | 默认值 | 说明 |
 |---|---|---|
-| **enabled** | true | 桥接启停，变更后需重启 Host |
-| **broadcastAll** | true | 全局广播总开关 |
-| **defaultUserId** | 空 | 留空使用绑定微信账号的 ownerUserId |
-| **includeInternal** | true | 包含内部/定时及微信发起回合 |
-| **includeSubagents** | true | 包含子代理回合 |
-| **includeSessionHint** | true | 消息末尾带 /session 续聊命令；开头对话 ID、标题固定不隐藏 |
-| **maxChunkBytes** | 1500 | 每段最多字节数，最多发送 20 段 |
-| **routeStorePath** | 空 | 会话路由及广播开关文件路径覆盖值 |
-| **accountConfigPath** | 空 | 微信账号配置文件路径覆盖值 |
-| **statePath** | 空 | 微信状态文件根目录覆盖值 |
+| `enabled` | `true` | 插件总开关；变更后建议重启 Host |
+| `broadcastAll` | `true` | 全局自动广播总开关 |
+| `typingIndicator` | `true` | 微信原生“正在输入”状态 |
+| `progressUpdates` | `true` | 回合开始发送一句“已开始思考。” |
+| `defaultUserId` | 空 | 额外受信任的微信用户 ID；留空使用绑定账号的 ownerUserId |
+| `activeBotId` | 空 | 指定使用的微信账号；留空用账号列表第一个 |
+| `maxChunkBytes` | `1500` | 单条微信消息最大字节数（UTF-8 安全，最多 20 段） |
+| `routeStorePath` / `accountConfigPath` / `statePath` | 空 | 覆盖默认数据路径 |
+| `includeSessionHint` | `true` | 广播末尾附带 `/session <会话ID>` 续接命令 |
+| `includeInternal` | `true` | 包含定时/内部/微信发起回合 |
+| `includeSubagents` | `true` | 包含子代理会话的完成广播（子代理不自动绑定、不发开始思考） |
+| `format` | `plain` | 文本格式 |
+| `sendLogLimit` | `20` | 状态接口保留的发送日志条数 |
 
-原有已持久化 enabled:false 或 broadcastAll:false 会得到尊重，**不会因升级被强行开启**。即使全局广播开启，也只有已绑定且未归档的会话具备广播资格。启动后会按上述规则自动绑定未归档普通会话；未扫码时不会连接微信，但绑定清单仍会同步。
+### 4. 启动与验证
 
-会话数据默认路径：**~/.dsh/integrations/dsh-wechat-allsessions/sessions.json**。请升级前备份。原 DSH 微信账号配置及 iLink 状态沿用原位置，本插件不会写回 dsh-im 的旧 state.json。
+1. 启动/重启 DSH Host；设置页应显示“微信助手”和版本号 `0.5.2`。
+2. 在设置页扫码绑定微信账号，或用 `/login` 接口获取二维码。
+3. 在微信里给机器人发送 `/help`（建立/刷新该用户的 context_token）。
+4. 请求 `GET /plugins/dsh-wechat-allsessions/status`，确认 `connected: true`、`polling: true`、`broadcastReady: true`。
+5. 让任意已绑定 DSH 会话完成一个回合：应收到“已开始思考。”和最终回答；模拟模型错误/限流时应收到错误通知。
 
-## 安装、升级和故障定位
+### 5. 运行与排障
 
-请阅读 [安装与升级指南](docs/INSTALL.md)，并确保同一微信账号**不能有两个 iLink getUpdates 消费者**：运行微信助手时，要停用 dsh-im 内对应的微信接收通道，否则可能丢消息、重复消息。
+- `broadcastReady: false` 且 `sendLog` 出现 `stale-token`：微信 context_token 已过期；给机器人发任意消息（例如 `/help`）即可刷新并自动补发 `pendingBroadcasts`。
+- `no-context-token`：从未收到该用户消息；先用该微信给机器人发一次 `/help`。
+- `connected: false` / 未轮询：检查账号配置、凭据以及是否与其他微信通道争抢同一账号的 `getUpdates`。
+- `/list` 提示无法确认完整目录：DSH 会话目录或归档状态服务暂时不可用；已绑定清单仍可使用，恢复后自动同步。
+- 离线测试：`npm test`（Node 内置测试运行器，全部为本地模拟，不发真实微信消息）。
+- 卸载：在插件管理器移除 `dsh-wechat-allsessions`；插件不会删除已有 `sessions.json`、微信账号配置与凭据。
 
-在设置 → **微信助手** 可查看已绑定清单与开关；微信端发送 `/list` 可以看到完整会话目录。若无法广播，请核对本机 **GET /plugins/dsh-wechat-allsessions/status**：
+---
 
-- **connected**：已加载微信绑定账号。
-- **polling**：长轮询正在运行。
-- **broadcastReady**：收件人的微信上下文令牌已就绪。若为 false，请用绑定的微信号向机器人发送一次 **/help**，让该用户的令牌建立后重试。
-- **sendLog**：记录 no-account、no-context-token 等具体拒发原因。
+## 五、项目参考与相关项目
 
-广播列表与微信普通消息路由独立。微信 /session 选择目标后，其他会话完成广播不会抢走回复目标。
+- **DeepSeek Harness（DSH）Host 接口**：本插件使用 `sessionController`（`list` / `create` / `prompt` / `selectModel` / `modelCatalog`）、`workspaceRegistry.archivedSessionIds`、`credentials`、`webServer`、`settings`，以及 Host 的 `session/event` 事件流。具体安装与升级步骤见 [docs/INSTALL.md](docs/INSTALL.md)。
+- **微信 iLink 协议参考**：协议常量、端点、请求头、消息形状与登录流程参考开源项目 `@xmanrui/dsh-im`（MIT，Copyright (c) 2026 xmanrui）；UTF-8 安全分段和每用户路由思路参考 `sgaofen/cli-in-wechat`（MIT）。详见 [third_party/NOTICE.txt](third_party/NOTICE.txt)。本项目不依赖、不导入这两个包，仅重新实现所需子集。
+- **模型目录与倍率**：只读取 DSH Host 当前 `modelCatalog()` 返回的渠道与模型，不虚构渠道/价格。
+- **许可证**：MIT，见 [LICENSE](LICENSE)。
 
-## 本机 HTTP 接口
+---
 
-原路径均保持不变（仅回环访问；POST 校验 Origin、限制请求体大小）：
+## 六、协议说明
 
-| 路径后缀 | 方法 | 用途 |
+### 1. 微信 iLink HTTP 协议
+
+- **Base URL**：`https://ilinkai.weixin.qq.com/`（仅允许 `*.weixin.qq.com` / `*.wechat.com` 的 HTTPS 地址）。
+- **通用请求头**：`iLink-App-Id: bot`、`iLink-App-ClientVersion`（客户端版本整数）、`AuthorizationType: ilink_bot_token`、`Authorization: Bearer <bot token>`、`X-WECHAT-UIN`（随机 uint32 的十进制字符串的 base64）；JSON 请求带 `content-type: application/json`。
+- **base_info**：`{ channel_version: "2.4.6", bot_agent: "DeepSeekHarness/1.1.0" }`。
+
+| 端点（相对 Base） | 方法 | 用途 |
 |---|---|---|
-| **/config** | GET / POST | 获取/保存全局设置 |
-| **/status** | GET | 状态、账号、会话数、广播就绪度与发送日志 |
-| **/sessions** | GET | 已绑定的未归档会话、会话 ID、标题、广播状态 |
-| **/sessions** | POST | `{sessionId, broadcastEnabled}` 修改开关；`{sessionId, remove:true}` 解除单个绑定；`{action:'clear'}` 清空全部绑定 |
-| **/login** | POST | 新账号二维码与扫码登录状态 |
+| `ilink/bot/get_bot_qrcode?bot_type=3` | POST | 获取登录二维码 |
+| `ilink/bot/get_qrcode_status?qrcode=...` | GET | 轮询扫码状态（wait/scaned/confirmed/expired 等） |
+| `ilink/bot/getupdates` | POST | 长轮询消息；请求 `get_updates_buf` 游标，响应 `msgs` 与新游标 |
+| `ilink/bot/sendmessage` | POST | 发送文本；`msg` 含 `to_user_id`、`client_id`、`message_type: 2`、`message_state: 2`、`item_list: [{type:1,text_item:{text}}]` 和可选 `context_token` |
+| `ilink/bot/getconfig` | POST | 获取仅驻内存的 `typing_ticket` |
+| `ilink/bot/sendtyping` | POST | 发送输入状态：`status: 1` 开始、`status: 2` 取消 |
+| `ilink/bot/msg/notifystart`、`ilink/bot/msg/notifystop` | POST | 通知微信侧桥接启动/停止 |
 
-公共前缀为 **/plugins/dsh-wechat-allsessions**。
+**消息收发约定**
 
-## 开发和验证
+- **入站**：`getupdates` 响应中的每条消息取 `from_user_id`、`message_id`、`item_list[].text_item.text`（或语音转文字）；同一账号同一时间只能有一个消费者。游标只在整批消息处理成功后持久化；`seenMessageIds` 去重。
+- **context_token**：每条入站消息携带 `context_token`，插件按用户保存；出站 `sendmessage` 默认携带它。该 token 有有效期，长时间无用户消息后微信返回 `errcode: -14, errmsg: "session timeout"`。插件先尝试**不带 context_token 重试一次**；仍失败则标记该用户 context 过期、暂存最终回复，等用户下次发消息带来新 token 后立即补发。`getconfig` 同样需要有效 context_token。
+- **出站分段**：按 UTF-8 码点和完整句子/段落切分，默认每段最多 1500 字节、最多 20 段；不切断 `/session <会话ID>` 命令。广播正文固定以“对话ID：… / 对话标题：…”开头，可选末尾附续接命令。
+- **错误处理**：网络错误对 `sendmessage` 最多重试两次（400ms/1200ms 退避）；`-14` 映射为 `stale-token`；其他非零 `ret`/`errcode` 映射为对应请求的 rejected 错误，不把微信凭据写入日志。
 
-~~~bash
-npm test
-~~~
+### 2. DSH 内部事件与接口
 
-离线测试使用假的账号和消息传输，覆盖自动发现、广播启停、历史迁移、权限边界、上下文令牌隔离、断连后重试、微信命令。**离线测试不等于真实微信 iLink 端到端验收**；实际安装后仍应在单独测试会话发送消息并检查微信是否真正收到。
+- **注入服务**：`settings`、`webServer`、`sessions`、`sessionController`、`workspaceRegistry`、`credentials`。
+- **监听事件（全局 `session/event`）**：
+  - `turn/start`：开始一个回合 → 每回合最多发一次 `已开始思考。`
+  - `user/message`：判定回合来源（web / im / internal）
+  - `assistant/message`、`assistant/chunk`、`tool/call`：累计最终文字；遇到工具调用清空此前候选文本
+  - `llm/retry`：限流/额度类失败（RATE_LIMIT / QUOTA / ACCOUNT_QUOTA / QUOTA_EXCEEDED）每回合最多广播一次重试提示
+  - `turn/end`：`completed` 广播最终文字；`error` 广播错误摘要；其他原因记录 `not-completed`
+  - `session/title`、`session/archive` / `unarchive`：更新标题、归档自动解绑/解档重新绑定
+- **会话清单**：`sessionController.list({}, signal)` 读取持久化目录，结合 `workspaceRegistry.archivedSessionIds`、`origin === 'subagent'`、`blank` 过滤；不完整目录或归档状态不可核实时不自动绑定/解绑，缺席不等于归档。
+- **新建/发送**：`sessionController.create({})`（失败时用上一会话 cwd 重试）创建会话；`sessionController.prompt({ requestId, sessionId, mode: 'queue', content: [{type:'text',text}] })` 发送提示词，requestId 由微信消息生成幂等键。
+- **模型选择**：`sessionController.modelCatalog()` 与 `sessionController.selectModel({sessionId, provider, model})`。
+- **本地 HTTP 管理接口**（仅回环，POST 校验 Origin，公共前缀 `/plugins/dsh-wechat-allsessions`）：
 
-MIT License。第三方版权说明见 [NOTICE](third_party/NOTICE.txt)。
+| 路径 | 方法 | 用途 |
+|---|---|---|
+| `/config` | GET / POST | 读取/修改配置 |
+| `/status` | GET | 运行状态、版本、事件健康、`broadcastReady`、`pendingBroadcasts`、发送日志 |
+| `/sessions` | GET | 已绑定未归档会话列表 |
+| `/sessions` | POST | `{sessionId, broadcastEnabled}` 切换广播；`{sessionId, remove:true}` 解除单个绑定；`{action:'clear'}` 清空全部绑定 |
+| `/login` | POST | 获取微信扫码二维码/登录状态 |
+| `/accounts/remove` | POST | 移除微信助手内的账号绑定（不删除共享凭据） |
+
+- **数据格式（sessions.json v3）**：`{ version: 3, users: { userId: {sessionId,title,cwd,updatedAt} }, sessions: { sessionId: {sessionId,title,cwd,archived,broadcastEnabled,bound,isSubagent,updatedAt} }, excluded: { sessionId: true } }`。`excluded` 记录用户清理过的会话，自动绑定会跳过，`/session add` 手动绑定会清除排除。
