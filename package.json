@@ -1,7 +1,7 @@
 {
   "name": "dsh-wechat-allsessions",
-  "version": "0.4.19",
-  "description": "微信助手：手动绑定与广播、微信输入状态、工具进度、静默重启与托盘幽灵图标修复。",
+  "version": "0.5.0",
+  "description": "微信助手：自动绑定未归档会话与归档自动解绑、绑定清理、微信自动发起新会话、输入状态、工具进度、静默重启与托盘幽灵图标修复。",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
