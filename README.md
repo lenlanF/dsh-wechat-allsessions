@@ -1,6 +1,6 @@
 # 微信助手（dsh-wechat-allsessions）
 
-**v0.5.5 · DeepSeek Harness（DSH）插件 · 微信 iLink 桥接**
+**v0.5.6 · DeepSeek Harness（DSH）插件 · 微信 iLink 桥接**
 
 把 DSH Host 里的会话事件桥接到微信 iLink：任务开始、最终回答、模型异常都能在微信收到；微信发来的文字也能直接进入指定的 DSH 会话，没有可用会话时自动新建。插件常驻 DSH Host 进程，不依赖 DSH 网页/客户端窗口一直打开。
 
@@ -50,7 +50,12 @@ DSH 负责执行 Agent 会话，微信负责随身通知与遥控。本项目在
 
 ---
 
-## 二、最后一次更新（v0.5.5）
+## 二、最后一次更新（v0.5.6）
+
+- **修复 context_token 过期被误报为 send-rejected**：微信发送先带 context_token，过期时返回 `-14`；随后不带 context_token 的兜底重试若被微信以其他原因拒绝，旧代码会抛出 `send-rejected` 而丢失“token 已过期”的判断，导致最终回复没有进入待补发队列、状态也显示就绪。现在只要第一次带 token 的请求是 `-14`，就始终按 `stale-token` 处理：标记上下文过期并把最终回复放进待补发队列，用户下次给机器人发消息刷新 token 后立即补发。发送日志新增 `providerCode` 字段，便于确认微信返回的具体错误码。
+- 版本：`package.json` 与插件运行版本均为 `0.5.6`。
+
+### 上一版更新（v0.5.5）
 
 - **开始思考通知附带用户提问**：回合开始时，把用户刚发送的消息一起广播为：
 
@@ -62,7 +67,7 @@ DSH 负责执行 Agent 会话，微信负责随身通知与遥控。本项目在
   适用于从 DSH 客户端或微信发起的用户提问；每个回合仍只发一条开始通知，不重复广播过程/工具/推理。内部运行时上下文（runtime-context）、定时任务说明等非用户消息不会附带；用户消息超过单条字节上限时按 UTF-8 安全截断并以 `…` 结尾。
 - 版本：`package.json` 与插件运行版本均为 `0.5.5`。
 
-### 上一版更新（v0.5.4）
+### 更早更新（v0.5.4）
 
 - **正在输入状态核查与恢复**：确认微信顶部“正在输入”依赖 iLink `getconfig` 的 `typing_ticket` 和有效的 `context_token`；context_token 过期（`-14 session timeout`）时无法获取 ticket，状态顶部不会显示。现在 typing 状态遇到 `stale-token` 会清除旧的输入状态，用户给机器人发任意消息刷新 context_token 后，若对应会话的回合仍在进行会立即重新发送“正在输入”；状态接口新增 `typingLastOkAt`、`typingLastErrorAt`、`typingLastErrorCode` 便于确认。`typingIndicator: false` 时不会发送。
 - 版本：`package.json` 与插件运行版本均为 `0.5.4`。
