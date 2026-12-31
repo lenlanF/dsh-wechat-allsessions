@@ -1,12 +1,16 @@
 # 微信助手（dsh-wechat-allsessions）
 
-**v0.5.0 · DeepSeek Harness 微信 iLink 插件**
+**v0.5.1 · DeepSeek Harness 微信 iLink 插件**
 
 微信助手自动绑定 DSH 中所有**未归档的普通用户会话**（包括冷态旧会话，排除子代理内部任务和空白占位会话），新会话自动纳入并广播最终消息；会话归档后自动解绑并清除指向它的回复路由。微信普通文字在没有可用回复会话时自动新建 DSH 会话；也可发送 `/new` 手动新建。`/session remove <会话ID>`、`/session clear` 或设置页可清理绑定，被清理的会话不再自动绑定（`/session add <会话ID>` 可手动恢复）。
 
 为兼容旧版数据，原 npm 包名、插件标识、配置命名空间、HTTP 接口前缀及 GitHub 仓库名称仍为 **dsh-wechat-allsessions**。**微信助手只是显示名称，不要将 Cordis ID 修改成中文。**
 
 ## 核心功能
+
+### 0.5.1 广播断线恢复（微信上下文超时）
+
+微信 iLink 的 `context_token` 会在一段时间没有收到用户消息后过期，`sendmessage` 返回 `errcode -14 / session timeout`，表现为任务跑完却没有广播到微信。现在发送遇到 -14 会先自动**不带 context_token 重试一次**；若仍被微信拒绝，则把这条最终回复暂存在内存队列里（每个收件人最多 20 条），状态页 `broadcastReady` 变为 false，发送日志记为 `stale-token`。**只要用户再给机器人发任意消息（例如 /help）**，插件会保存新的 context_token 并立即补发队列里的回复，随后广播恢复。DSH 窗口关闭/最小化到托盘、Web 客户端断开重连都不会停止 Host 内的插件和广播；彻底退出 DSH 后重新打开，插件随 Host 自动启动并重新连接微信轮询。
 
 ### 0.5.0 自动绑定、归档解绑、绑定清理与自动新建会话
 
